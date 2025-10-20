@@ -8,11 +8,19 @@
 #   Docker/Nginx readiness, and safe container start.
 # ==============================================================
 
+# Exit codes
+EXIT_INPUT_ERROR=1
+EXIT_GIT_ERROR=2
+EXIT_SSH_ERROR=3
+EXIT_DOCKER_ERROR=4
+EXIT_NGINX_ERROR=5
+EXIT_VALIDATION_ERROR=6
+
 # ---------------------------
 # Setup: Logging & Safety
 # ---------------------------
 
-LOG_FILE="deploy_$(date +%Y%m%d_%H%M%S).log"
+LOG_FILE="deploy_$(date +%Y%m%d).log"
 exec > >(tee -a "$LOG_FILE") 2>&1
 set -e
 trap 'echo "Something went wrong. Check the log file: $LOG_FILE" && exit 1' ERR
@@ -20,6 +28,28 @@ trap 'echo "Something went wrong. Check the log file: $LOG_FILE" && exit 1' ERR
 echo "========================================"
 echo "Starting Automated Deployment Script"
 echo "========================================"
+
+# Check for cleanup flag
+if [[ "$1" == "--cleanup" ]]; then
+  echo "Cleanup mode activated..."
+  read -p "Enter remote SSH username: " SSH_USER
+  read -p "Enter remote server IP: " SERVER_IP
+  read -p "Enter SSH key path: " SSH_KEY
+  read -p "Enter container/repo name to remove: " REPO_NAME
+  
+  echo "Removing deployment resources..."
+  ssh -i "$SSH_KEY" "$SSH_USER@$SERVER_IP" << EOF
+    sudo docker stop $REPO_NAME 2>/dev/null || true
+    sudo docker rm $REPO_NAME 2>/dev/null || true
+    sudo docker rmi $REPO_NAME 2>/dev/null || true
+    sudo rm -f /etc/nginx/sites-enabled/app.conf
+    sudo rm -f /etc/nginx/sites-available/app.conf
+    sudo systemctl reload nginx
+    rm -rf ~/app
+    echo "Cleanup complete!"
+EOF
+  exit 0
+fi
 
 # ---------------------------
 # 1. Collect User Parameters
@@ -38,7 +68,7 @@ BRANCH=${BRANCH:-main}
 for var in "$REPO_URL" "$PAT" "$SSH_USER" "$SERVER_IP" "$SSH_KEY" "$APP_PORT"; do
   if [[ -z "$var" ]]; then
     echo "Missing required input. Please re-run the script."
-    exit 1
+    exit $EXIT_INPUT_ERROR
   fi
 done
 echo "All inputs collected successfully."
@@ -53,10 +83,10 @@ REPO_NAME=$(basename -s .git "$REPO_URL")
 if [[ -d "$REPO_NAME" ]]; then
   echo "Repository already exists. Pulling latest changes..."
   cd "$REPO_NAME"
-  git pull origin "$BRANCH"
+  git pull origin "$BRANCH" || { echo "Git pull failed"; exit $EXIT_GIT_ERROR; }
 else
   echo "Cloning fresh copy of repo..."
-  git clone -b "$BRANCH" "https://${PAT}@${REPO_URL#https://}" "$REPO_NAME"
+  git clone -b "$BRANCH" "https://${PAT}@${REPO_URL#https://}" "$REPO_NAME" || { echo "Git clone failed"; exit $EXIT_GIT_ERROR; }
   cd "$REPO_NAME"
 fi
 
@@ -72,15 +102,18 @@ elif [[ -f "Dockerfile" ]]; then
   echo "Found Dockerfile — will build image manually."
 else
   echo "No Dockerfile or docker-compose.yml found. Exiting..."
-  exit 1
+  exit $EXIT_DOCKER_ERROR
 fi
 
 # ---------------------------
-# 4.Test SSH Connection
+# 4. Test SSH Connection
 # ---------------------------
 
 echo "Testing SSH connection to server..."
-ssh -i "$SSH_KEY" -o StrictHostKeyChecking=no "$SSH_USER@$SERVER_IP" "echo 'Connected successfully.'"
+if ! ssh -i "$SSH_KEY" -o StrictHostKeyChecking=no -o ConnectTimeout=10 "$SSH_USER@$SERVER_IP" "echo 'Connected successfully.'" 2>/dev/null; then
+  echo "SSH connection failed. Check your credentials."
+  exit $EXIT_SSH_ERROR
+fi
 
 # ---------------------------
 # 5. Prepare Remote Environment
@@ -90,7 +123,7 @@ echo "Preparing environment on remote server..."
 ssh -i "$SSH_KEY" "$SSH_USER@$SERVER_IP" << 'ENVSSH'
   set -e
   echo "Checking system packages..."
-  sudo apt update -y && sudo apt upgrade -y
+  sudo apt update -y
 
   echo "Ensuring Docker, Docker Compose, and Nginx are installed..."
   for pkg in docker.io docker-compose nginx; do
@@ -123,8 +156,7 @@ ssh -i "$SSH_KEY" "$SSH_USER@$SERVER_IP" << 'ENVSSH'
   sudo rm -f /etc/nginx/sites-enabled/app.conf
   sudo rm -f /etc/nginx/sites-available/app.conf
   
-  echo "Ensuring Nginx is running with default config..."
-  sudo nginx -t || true
+  echo "Ensuring Nginx is running..."
   if systemctl is-active --quiet nginx; then
     echo "Nginx is already running."
   else
@@ -142,7 +174,7 @@ ENVSSH
 
 echo "Copying project files to remote server..."
 ssh -i "$SSH_KEY" "$SSH_USER@$SERVER_IP" "rm -rf ~/app && mkdir -p ~/app"
-scp -i "$SSH_KEY" -r ./* "$SSH_USER@$SERVER_IP:~/app/"
+scp -i "$SSH_KEY" -r ./* "$SSH_USER@$SERVER_IP:~/app/" || { echo "File transfer failed"; exit $EXIT_DOCKER_ERROR; }
 
 # ---------------------------
 # 7. Deploy Application
@@ -150,15 +182,15 @@ scp -i "$SSH_KEY" -r ./* "$SSH_USER@$SERVER_IP:~/app/"
 
 echo "Deploying Dockerized application..."
 if [[ "$DEPLOY_TYPE" == "compose" ]]; then
-  ssh -i "$SSH_KEY" "$SSH_USER@$SERVER_IP" "cd ~/app && sudo docker-compose up -d --build"
+  ssh -i "$SSH_KEY" "$SSH_USER@$SERVER_IP" "cd ~/app && sudo docker-compose down 2>/dev/null || true && sudo docker-compose up -d --build" || { echo "Docker Compose deployment failed"; exit $EXIT_DOCKER_ERROR; }
 else
   ssh -i "$SSH_KEY" "$SSH_USER@$SERVER_IP" "
   cd ~/app &&
-    sudo docker stop $REPO_NAME || true &&
-    sudo docker rm $REPO_NAME || true &&
+    sudo docker stop $REPO_NAME 2>/dev/null || true &&
+    sudo docker rm $REPO_NAME 2>/dev/null || true &&
     sudo docker build -t $REPO_NAME . &&
     sudo docker run -d --name $REPO_NAME -p ${APP_PORT}:80 $REPO_NAME
-  "
+  " || { echo "Docker deployment failed"; exit $EXIT_DOCKER_ERROR; }
 fi
 echo "Application deployed successfully."
 
@@ -184,15 +216,20 @@ server {
 }
 ENDNGINX
 
-  # Replace APP_PORT placeholder with actual value
   sudo sed -i 's/\${APP_PORT}/${APP_PORT}/g' /etc/nginx/sites-available/app.conf
 
-  # Disable default Nginx site to prevent conflicts
   echo "Disabling default Nginx site..."
   sudo rm -f /etc/nginx/sites-enabled/default
 
   sudo ln -sf /etc/nginx/sites-available/app.conf /etc/nginx/sites-enabled/app.conf
-  sudo nginx -t && sudo systemctl reload nginx
+  
+  if sudo nginx -t; then
+    sudo systemctl reload nginx
+    echo "Nginx configured successfully."
+  else
+    echo "Nginx configuration test failed!"
+    exit $EXIT_NGINX_ERROR
+  fi
 ENDSSH
 
 echo "Nginx configuration complete."
@@ -202,17 +239,66 @@ echo "Nginx configuration complete."
 # ---------------------------
 
 echo "Verifying deployment..."
-ssh -i "$SSH_KEY" "$SSH_USER@$SERVER_IP" << 'ENDSSH'
-  echo "Checking running containers..."
-  sudo docker ps
 
-  echo "Checking Nginx status..."
-  sudo systemctl status nginx --no-pager
+# Check on remote server
+VALIDATION_RESULT=$(ssh -i "$SSH_KEY" "$SSH_USER@$SERVER_IP" << 'ENDSSH'
+  # Check Docker service
+  if ! systemctl is-active --quiet docker; then
+    echo "FAIL: Docker service not running"
+    exit 1
+  fi
+  echo "PASS: Docker service is running"
 
-  echo "Testing app endpoint..."
-  curl -I http://localhost || true
+  # Check container is running
+  if ! sudo docker ps | grep -q "$REPO_NAME\|app"; then
+    echo "FAIL: Container not running"
+    exit 1
+  fi
+  echo "PASS: Container is running"
+
+  # Check Nginx service
+  if ! systemctl is-active --quiet nginx; then
+    echo "FAIL: Nginx service not running"
+    exit 1
+  fi
+  echo "PASS: Nginx service is running"
+
+  # Test local endpoint
+  if curl -s -o /dev/null -w "%{http_code}" http://localhost | grep -q "200\|301\|302"; then
+    echo "PASS: Application responds on localhost"
+  else
+    echo "FAIL: Application not responding"
+    exit 1
+  fi
+
+  echo "SUCCESS"
 ENDSSH
+)
 
+echo "$VALIDATION_RESULT"
+
+if [[ "$VALIDATION_RESULT" != *"SUCCESS"* ]]; then
+  echo "Validation failed. Check the logs."
+  exit $EXIT_VALIDATION_ERROR
+fi
+
+# Test from external network
+echo "Testing external access..."
+sleep 3
+HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://$SERVER_IP" || echo "000")
+
+if [[ "$HTTP_CODE" =~ ^(200|301|302)$ ]]; then
+  echo "PASS: Application is accessible externally (HTTP $HTTP_CODE)"
+else
+  echo "WARNING: External access returned HTTP $HTTP_CODE"
+  echo "This might be due to firewall rules. Check security groups/firewall settings."
+fi
+
+echo ""
+echo "=========================================="
 echo "Deployment completed successfully!"
-echo "Visit your app at: http://$SERVER_IP"
+echo "=========================================="
+echo "Your app is available at: http://$SERVER_IP"
 echo "Logs saved in: $LOG_FILE"
+echo ""
+echo "To remove all resources, run: ./deploy.sh --cleanup"
